@@ -8,6 +8,7 @@ import os
 import re
 
 from homeassistant.core import HomeAssistant
+from homeassistant.util import dt as dt_util
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from .npc_api import EVNAPI
 from .const import SCAN_INTERVAL, DB_PATH, DOMAIN
@@ -44,16 +45,20 @@ class EVNDataUpdateCoordinator(DataUpdateCoordinator):
 
             # Fetch daily data in batches of 15 days
             # Start from 01/01/2025 to today
-            today = datetime.now()
+            # Use Home Assistant's configured local timezone (normally Asia/Ho_Chi_Minh).
+            # A daily reading for today may still be partial, so only fetch complete days.
+            today = dt_util.now().replace(tzinfo=None)
+            local_today = today.date()
+            yesterday = datetime.combine(local_today - timedelta(days=1), datetime.min.time())
             start_date = datetime(2025, 1, 1)
             batch_days = 15
-            
-            # Calculate all batches
+
+            # Fetch daily consumption only through yesterday; never manufacture today's total.
             all_daily_data = []
             current_start = start_date
-            
-            while current_start < today:
-                current_end = min(current_start + timedelta(days=batch_days - 1), today)
+
+            while current_start <= yesterday:
+                current_end = min(current_start + timedelta(days=batch_days - 1), yesterday)
                 from_date_str = current_start.strftime("%d/%m/%Y")
                 to_date_str = current_end.strftime("%d/%m/%Y")
                 
@@ -149,8 +154,22 @@ class EVNDataUpdateCoordinator(DataUpdateCoordinator):
             prev_ngay = None
             
             for record in sorted_data:
-                # Parse date from record (format may vary)
+                # A record without an explicit, valid API date must never be assigned today's date.
                 ngay = self._parse_date(record)
+                if not ngay:
+                    _LOGGER.warning("Bỏ qua bản ghi tiêu thụ không có ngày hợp lệ: %s", record)
+                    continue
+                try:
+                    record_date = datetime.strptime(ngay, "%d-%m-%Y").date()
+                except ValueError:
+                    _LOGGER.warning("Bỏ qua bản ghi có ngày không hợp lệ: %s", record)
+                    continue
+
+                # Today's reading may be incomplete; future-dated rows are also rejected.
+                if record_date >= dt_util.now().date():
+                    _LOGGER.debug("Bỏ qua dữ liệu tiêu thụ ngày hiện tại/tương lai: %s", ngay)
+                    continue
+
                 # Try multiple field names for chi_so
                 chi_so = self._parse_float(
                     record.get("CHISO_MOI") or 
@@ -211,14 +230,27 @@ class EVNDataUpdateCoordinator(DataUpdateCoordinator):
                 
 
 
+                # Ignore fully empty records; do not create a fake day in the database.
+                if chi_so is None and dien_tieu_thu is None:
+                    _LOGGER.debug("Bỏ qua bản ghi không có chỉ số/điện tiêu thụ ngày %s", ngay)
+                    continue
+
+                # Preserve existing valid values if this API response omits a field.
                 cursor.execute("""
-                    INSERT OR REPLACE INTO daily_consumption 
+                    INSERT INTO daily_consumption
                     (userevn, ngay, chi_so, dien_tieu_thu_kwh)
                     VALUES (?, ?, ?, ?)
+                    ON CONFLICT(userevn, ngay) DO UPDATE SET
+                        chi_so = COALESCE(excluded.chi_so, daily_consumption.chi_so),
+                        dien_tieu_thu_kwh = COALESCE(
+                            excluded.dien_tieu_thu_kwh, daily_consumption.dien_tieu_thu_kwh
+                        )
                 """, (self.customer_id, ngay, chi_so, dien_tieu_thu))
-                
-                prev_chi_so = chi_so
-                prev_ngay = ngay
+
+                # Keep the last real meter reading for contiguous-day calculations.
+                if chi_so is not None:
+                    prev_chi_so = chi_so
+                    prev_ngay = ngay
 
             conn.commit()
             conn.close()
@@ -534,17 +566,17 @@ class EVNDataUpdateCoordinator(DataUpdateCoordinator):
                     _LOGGER.debug(f"Error parsing date {date_str} from field {field}: {e}")
                     continue
         
-        # Default to today
-        _LOGGER.debug(f"Could not parse date from record: {record}, using today")
-        return datetime.now().strftime("%d-%m-%Y")
+        # Never invent a date: doing so can create a false record for today.
+        _LOGGER.debug("Could not parse date from record; skipping record: %s", record)
+        return ""
 
     def _parse_date_for_sort(self, record: Dict) -> datetime:
         """Parse date for sorting purposes."""
         date_str = self._parse_date(record)
         try:
             return datetime.strptime(date_str, "%d-%m-%Y")
-        except:
-            return datetime.now()
+        except (TypeError, ValueError):
+            return datetime.max
 
     def _parse_float(self, value: Any) -> Optional[float]:
         """Parse float value from various formats."""
