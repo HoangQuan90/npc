@@ -167,160 +167,65 @@ def laydientieuthuthang(userevn, month, year):
 
 def laychisongaygannhat(userevn, date_str, reverse=False):
     """
-    Lấy chỉ số điện ngày gần nhất trong tháng/năm của date_str
-    - userevn: mã khách hàng
-    - date_str: ngày dạng yyyy-mm-dd hoặc dd-mm-yyyy
-    - reverse: nếu True thì lấy ngày gần nhất TRƯỚC ngày cần tìm, False thì lấy ngày gần nhất SAU ngày cần tìm
+    Tra cứu chỉ số đúng ngày được yêu cầu.
+
+    Giữ tham số reverse để tương thích với các nơi gọi cũ, nhưng không dùng
+    ngày gần nhất trước/sau: thiếu dữ liệu đúng ngày thì trả về (None, None).
     """
-    # Fix lỗi date_str là None hoặc không đúng định dạng
-    if not date_str or not isinstance(date_str, str) or len(date_str) != 10:
-        _LOGGER.debug(f"laychisongaygannhat: date_str không hợp lệ: {date_str}")
+    if not isinstance(date_str, str) or not date_str.strip():
         return None, None
-    # Tạo db_date (dd-mm-yyyy) từ date_str
-    if date_str[4] == '-':  # yyyy-mm-dd
-        y, m, d = date_str.split('-')
-        date_str_db = f"{d}-{m}-{y}"
-        _LOGGER.debug(f"laychisongaygannhat: Chuyển từ yyyy-mm-dd ({date_str}) -> dd-mm-yyyy ({date_str_db})")
-    elif date_str[2] == '-':  # dd-mm-yyyy
-        date_str_db = date_str
-        _LOGGER.debug(f"laychisongaygannhat: Giữ nguyên dd-mm-yyyy: {date_str_db}")
-    else:
-        _LOGGER.debug(f"laychisongaygannhat: Định dạng date_str không đúng: {date_str}")
-        return None, None
-    # Lấy các thành phần ngày, tháng, năm
+
+    date_str = date_str.strip()
     try:
-        d, m, y = date_str_db.split("-")
-        _LOGGER.debug(f"laychisongaygannhat: Trích xuất d={d}, m={m}, y={y} từ {date_str_db}")
-    except Exception as e:
-        _LOGGER.debug(f"laychisongaygannhat: Lỗi tách date_str_db: {date_str_db}, lỗi: {str(e)}")
+        if len(date_str) == 10 and date_str[4] == "-":
+            requested_date = datetime.strptime(date_str, "%Y-%m-%d")
+        elif len(date_str) == 10 and date_str[2] == "-":
+            requested_date = datetime.strptime(date_str, "%d-%m-%Y")
+        elif len(date_str) == 10 and date_str[2] == "/":
+            requested_date = datetime.strptime(date_str, "%d/%m/%Y")
+        else:
+            _LOGGER.debug("laychisongaygannhat: Định dạng ngày không hợp lệ: %s", date_str)
+            return None, None
+    except ValueError:
+        _LOGGER.debug("laychisongaygannhat: Ngày không hợp lệ: %s", date_str)
         return None, None
-    # Thực hiện truy vấn DB
+
+    date_db = requested_date.strftime("%d-%m-%Y")
+    conn = None
     try:
         conn = sqlite3.connect(DB_PATH)
         cursor = conn.cursor()
-
-        # Nếu reverse=True: tìm ngày gần nhất TRƯỚC ngày cần tìm -> sắp xếp giảm dần (DESC)
-        # Nếu reverse=False: tìm ngày gần nhất SAU ngày cần tìm -> sắp xếp tăng dần (ASC)
-        date_order = "DESC" if reverse else "ASC"
-
-        # Tạo câu lệnh SQL để tìm chỉ số gần nhất
-        # Đối với ngày cụ thể, chúng ta cần thêm điều kiện so sánh ngày
-        # Điều kiện cho ngày sau (reverse=False)
-        day_condition_after = (
-            f"AND (substr(ngay,7,4) > '{y}' OR "
-            f"(substr(ngay,7,4) = '{y}' AND "
-            f"substr(ngay,4,2) > '{m}') OR "
-            f"(substr(ngay,7,4) = '{y}' AND "
-            f"substr(ngay,4,2) = '{m}' AND "
-            f"substr(ngay,1,2) >= '{d}'))"
+        cursor.execute(
+            """
+            SELECT ngay, chi_so
+            FROM daily_consumption
+            WHERE userevn = ? AND ngay = ?
+              AND chi_so IS NOT NULL
+              AND TRIM(CAST(chi_so AS TEXT)) != ''
+              AND LOWER(TRIM(CAST(chi_so AS TEXT))) NOT IN
+                  ('không có dữ liệu', 'khôngcódữliệu', 'none', 'null')
+            LIMIT 1
+            """,
+            (userevn, date_db),
         )
-
-        # Điều kiện cho ngày trước (reverse=True)
-        day_condition_before = (
-            f"AND (substr(ngay,7,4) < '{y}' OR "
-            f"(substr(ngay,7,4) = '{y}' AND "
-            f"substr(ngay,4,2) < '{m}') OR "
-            f"(substr(ngay,7,4) = '{y}' AND "
-            f"substr(ngay,4,2) = '{m}' AND "
-            f"substr(ngay,1,2) <= '{d}'))"
-        )
-
-        day_condition = day_condition_before if reverse else day_condition_after
-
-        query = (
-            "SELECT ngay, chi_so FROM daily_consumption "
-            "WHERE userevn=? "
-            f"{day_condition} "
-            "AND chi_so IS NOT NULL AND chi_so != '' "
-            "AND lower(chi_so) != 'không có dữ liệu' AND chi_so != 'Khôngcódữliệu' "
-            f"ORDER BY substr(ngay,7,4) {date_order}, substr(ngay,4,2) {date_order}, substr(ngay,1,2) {date_order} "
-            "LIMIT 1"
-        )
-
-        # Thực hiện truy vấn
-        _LOGGER.debug(f"laychisongaygannhat: SQL query: {query}")
-        _LOGGER.debug(f"laychisongaygannhat: Params: userevn={userevn}")
-        cursor.execute(query, (userevn,))
         row = cursor.fetchone()
-        _LOGGER.debug(f"laychisongaygannhat: Kết quả truy vấn: {row}")
-
-        # Nếu không tìm thấy, thử mở rộng tìm kiếm trong cùng tháng
         if not row:
-            _LOGGER.debug("laychisongaygannhat: Thử tìm trong cùng tháng")
-            query_month = (
-                "SELECT ngay, chi_so FROM daily_consumption "
-                "WHERE userevn=? "
-                "AND substr(ngay,4,2)=? AND substr(ngay,7,4)=? "
-                "AND chi_so IS NOT NULL AND chi_so != '' "
-                "AND lower(chi_so) != 'không có dữ liệu' AND chi_so != 'Khôngcódữliệu' "
-                f"ORDER BY substr(ngay,1,2) {date_order} "
-                "LIMIT 1"
+            _LOGGER.debug(
+                "laychisongaygannhat: Không có dữ liệu đúng ngày %s cho %s; không lấy ngày khác",
+                date_db, userevn
             )
-            cursor.execute(query_month, (userevn, m, y))
-            row = cursor.fetchone()
-            _LOGGER.debug(f"laychisongaygannhat: Kết quả truy vấn cùng tháng: {row}")
-
-            # Nếu vẫn không tìm thấy, thử tìm không giới hạn
-            if not row:
-                _LOGGER.debug("laychisongaygannhat: Thử tìm không giới hạn ngày")
-                query_alt = (
-                    "SELECT ngay, chi_so FROM daily_consumption "
-                    "WHERE userevn=? "
-                    "AND chi_so IS NOT NULL AND chi_so != '' "
-                    "AND lower(chi_so) != 'không có dữ liệu' AND chi_so != 'Khôngcódữliệu' "
-                    f"ORDER BY substr(ngay,7,4) {date_order}, substr(ngay,4,2) {date_order}, "
-                    f"substr(ngay,1,2) {date_order} "
-                    "LIMIT 1"
-                )
-                cursor.execute(query_alt, (userevn,))
-                row = cursor.fetchone()
-                _LOGGER.debug(f"laychisongaygannhat: Kết quả truy vấn mở rộng: {row}")
-
-                # Vẫn không tìm thấy, kiểm tra xem có bản ghi nào trong DB không để debug
-                if not row:
-                    cursor.execute("SELECT COUNT(*) FROM daily_consumption WHERE userevn=?", (userevn,))
-                    count_row = cursor.fetchone()
-                    _LOGGER.debug(f"Tổng số bản ghi cho {userevn}: {count_row[0] if count_row else 0}")
-                    # Kiểm tra một số bản ghi đầu tiên để xem dạng dữ liệu
-                    cursor.execute(
-                        "SELECT ngay, chi_so FROM daily_consumption WHERE userevn=? LIMIT 5",
-                        (userevn,)
-                    )
-                    sample_rows = cursor.fetchall()
-                    _LOGGER.debug(f"laychisongaygannhat: Mẫu dữ liệu: {sample_rows}")
-
-        conn.close()
-        if row and row[1] is not None:
-            try:
-                ngay = row[0]
-                chi_so_value = row[1]
-                
-                # Kiểm tra thêm một lần nữa để đảm bảo không lấy dữ liệu không hợp lệ
-                # row[1] có thể là float hoặc string
-                if isinstance(chi_so_value, str):
-                    if chi_so_value == "Khôngcódữliệu" or chi_so_value.lower() == "không có dữ liệu":
-                        _LOGGER.debug(f"laychisongaygannhat: Bỏ qua dữ liệu không hợp lệ {chi_so_value}")
-                        return None, None
-                
-                chi_so = chuyen_doi_so(chi_so_value)
-                if chi_so is None:
-                    _LOGGER.debug(f"laychisongaygannhat: Lỗi chuyển đổi chỉ số: {chi_so_value}")
-                    return None, None
-                _LOGGER.debug(f"laychisongaygannhat: Thành công, ngày={ngay}, chỉ số={chi_so}")
-                return chi_so, ngay
-            except (TypeError, ValueError, AttributeError) as e:
-                _LOGGER.debug(f"laychisongaygannhat: Lỗi chuyển đổi chỉ số: {row[1]}, lỗi: {str(e)}")
-                return None, None
-        else:
-            _LOGGER.debug(f"laychisongaygannhat: Không tìm thấy dữ liệu cho {userevn}")
             return None, None
+
+        value = chuyen_doi_so(row[1])
+        if value is None:
+            return None, None
+        return value, row[0]
     except Exception as e:
-        _LOGGER.debug(f"laychisongaygannhat: Lỗi truy vấn DB: {str(e)}")
-        try:
-            conn.close()
-        except Exception:
-            pass
+        _LOGGER.debug("laychisongaygannhat: Lỗi truy vấn DB: %s", e)
         return None, None
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def laykhoangtieuthukynay(userevn, start_date, end_date):
@@ -393,7 +298,10 @@ def laylichcatdien(userevn):
                    thoi_gian_ket_thuc, ly_do, khu_vuc
             FROM power_outage_schedule
             WHERE userevn=?
-            ORDER BY ngay_bat_dau DESC
+            ORDER BY
+                substr(ngay_bat_dau, 7, 4) DESC,
+                substr(ngay_bat_dau, 4, 2) DESC,
+                substr(ngay_bat_dau, 1, 2) DESC
             """,
             (userevn,)
         )
@@ -412,6 +320,7 @@ def laylichcatdien(userevn):
                 
                 result.append({
                     "Ngày": ngay,
+                    "Ngày kết thúc": str(row[1]) if row[1] else ngay,
                     "Thời gian từ": thoi_gian_tu,
                     "Thời gian đến": thoi_gian_den,
                     "Lý do": ly_do,

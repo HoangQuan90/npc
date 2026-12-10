@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
 import sqlite3
 import os
+import re
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -98,12 +99,16 @@ class EVNDataUpdateCoordinator(DataUpdateCoordinator):
                 # Also save to monthly_bill table
                 await self._save_hoadon_to_monthly_bill(bill_data["data"])
 
-            # Fetch power outage schedule (from start date to today)
-            from_date = start_date.strftime("%d/%m/%Y")
-            to_date = today.strftime("%d/%m/%Y")
-            outage_data = await self.api.get_ngungcapdien(from_date, to_date)
-            if outage_data and outage_data.get("data"):
-                await self._save_outage_data(outage_data["data"])
+            # Fetch outage schedules for recent history and the next 365 days.
+            outage_from = (today - timedelta(days=30)).strftime("%d/%m/%Y")
+            outage_to = (today + timedelta(days=365)).strftime("%d/%m/%Y")
+            outage_data = await self.api.get_ngungcapdien(outage_from, outage_to)
+            if outage_data:
+                outage_records = outage_data.get("data", [])
+                if isinstance(outage_records, dict):
+                    outage_records = outage_records.get("data", [])
+                if isinstance(outage_records, list) and outage_records:
+                    await self._save_outage_data(outage_records)
 
             # Return summary data
             return {
@@ -222,75 +227,59 @@ class EVNDataUpdateCoordinator(DataUpdateCoordinator):
         except Exception as e:
             _LOGGER.error(f"Error saving daily data: {e}", exc_info=True)
 
-    async def _save_monthly_data(self, data: list, month: int, year: int):
-        """Save monthly bill data to database."""
+    async def _save_monthly_data(self, data: Any, month: int, year: int):
+        """Save monthly consumption data (API may return a dict or a list)."""
         if not data:
             return
-
         try:
+            if isinstance(data, dict):
+                record = data
+            elif isinstance(data, list) and data and isinstance(data[0], dict):
+                record = data[0]
+            else:
+                return
+
+            san_luong = self._parse_float(
+                record.get("DIEN_TTHU") or record.get("dien_tthu")
+                or record.get("SAN_LUONG") or record.get("san_luong")
+                or record.get("ChiSoThang") or record.get("chi_so_thang")
+            )
+            if san_luong is None:
+                chi_so_moi = self._parse_float(
+                    record.get("CHISO_MOI") or record.get("chi_so_moi")
+                    or record.get("ChiSoCuoi")
+                )
+                chi_so_cu = self._parse_float(
+                    record.get("CHISO_CU") or record.get("chi_so_cu")
+                    or record.get("ChiSoDau")
+                )
+                if chi_so_moi is not None and chi_so_cu is not None:
+                    san_luong = chi_so_moi - chi_so_cu
+            if san_luong is None:
+                return
+
             os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
             conn = sqlite3.connect(DB_PATH)
-            cursor = conn.cursor()
-
-            # Create table if not exists
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS monthly_bill (
-                    userevn TEXT,
-                    thang INTEGER,
-                    nam INTEGER,
-                    tien_dien REAL,
-                    san_luong_kwh REAL,
-                    PRIMARY KEY (userevn, thang, nam)
-                )
-            """)
-
-            # Extract monthly totals from data
-            # API response structure: data is a list with one record
-            # Record contains: CHISO_MOI, CHISO_CU, DIEN_TTHU
-            tien_dien = None
-            san_luong = None
-            
-            if isinstance(data, list) and len(data) > 0:
-                # Get from first record
-                record = data[0]
-                
-                # Điện tiêu thụ từ DIEN_TTHU
-                san_luong = self._parse_float(
-                    record.get("DIEN_TTHU") or
-                    record.get("dien_tthu") or
-                    record.get("SAN_LUONG") or
-                    record.get("san_luong")
-                )
-                
-                # Nếu không có, tính từ CHISO_MOI - CHISO_CU
-                if san_luong is None:
-                    chi_so_moi = self._parse_float(
-                        record.get("CHISO_MOI") or 
-                        record.get("chi_so_moi")
-                    )
-                    chi_so_cu = self._parse_float(
-                        record.get("CHISO_CU") or 
-                        record.get("chi_so_cu")
-                    )
-                    if chi_so_moi is not None and chi_so_cu is not None:
-                        san_luong = chi_so_moi - chi_so_cu
-                
-                # Tiền điện không có trong chisothang, sẽ lấy từ hoadon
-                # Chỉ lưu san_luong ở đây
-
-            if san_luong is not None:
+            try:
+                cursor = conn.cursor()
                 cursor.execute("""
-                    INSERT OR REPLACE INTO monthly_bill 
+                    CREATE TABLE IF NOT EXISTS monthly_bill (
+                        userevn TEXT, thang INTEGER, nam INTEGER,
+                        tien_dien REAL, san_luong_kwh REAL,
+                        PRIMARY KEY (userevn, thang, nam)
+                    )
+                """)
+                cursor.execute("""
+                    INSERT OR REPLACE INTO monthly_bill
                     (userevn, thang, nam, tien_dien, san_luong_kwh)
                     VALUES (?, ?, ?, ?, ?)
-                """, (self.customer_id, month, year, tien_dien, san_luong))
-
-            conn.commit()
-            conn.close()
-            _LOGGER.debug(f"Saved monthly data for {self.customer_id}, {month}/{year}")
-
+                """, (self.customer_id, month, year, None, san_luong))
+                conn.commit()
+            finally:
+                conn.close()
+            _LOGGER.debug("Saved monthly data for %s, %s/%s", self.customer_id, month, year)
         except Exception as e:
-            _LOGGER.error(f"Error saving monthly data: {e}", exc_info=True)
+            _LOGGER.error("Error saving monthly data: %s", e, exc_info=True)
 
     async def _save_bill_data(self, data: list):
         """Save bill data (tiền nợ) to database."""
@@ -381,92 +370,92 @@ class EVNDataUpdateCoordinator(DataUpdateCoordinator):
             _LOGGER.error(f"Error saving hóa đơn to monthly_bill: {e}", exc_info=True)
 
     async def _save_outage_data(self, data: list):
-        """Save power outage schedule to database."""
+        """Save outage schedules, preserving start/end dates including future dates."""
         if not data:
             return
+
+        def parse_outage_date(value):
+            if value is None:
+                return ""
+            raw = str(value).strip()
+            if not raw or raw.lower() in ("none", "null"):
+                return ""
+            raw = raw.replace("–", "đến").replace("—", "đến")
+            raw = re.split(r"\\s+đến\\s+", raw, flags=re.IGNORECASE)[0].strip()
+            for fmt in ("%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y", "%d/%m", "%d-%m"):
+                try:
+                    parsed = datetime.strptime(raw, fmt)
+                    if fmt in ("%d/%m", "%d-%m"):
+                        parsed = parsed.replace(year=datetime.now().year)
+                    return parsed.strftime("%d-%m-%Y")
+                except ValueError:
+                    continue
+            return ""
 
         try:
             os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
             conn = sqlite3.connect(DB_PATH)
-            cursor = conn.cursor()
-
-            # Create table if not exists
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS power_outage_schedule (
-                    userevn TEXT,
-                    ngay_bat_dau TEXT,
-                    ngay_ket_thuc TEXT,
-                    thoi_gian_bat_dau TEXT,
-                    thoi_gian_ket_thuc TEXT,
-                    ly_do TEXT,
-                    khu_vuc TEXT,
-                    PRIMARY KEY (userevn, ngay_bat_dau, thoi_gian_bat_dau)
-                )
-            """)
-
-            for outage in data:
-                # Try multiple field names for NPC API
-                ngay_bat_dau = (
-                    outage.get("NGAY_BAT_DAU") or 
-                    outage.get("ngay_bat_dau") or
-                    outage.get("NGAY") or
-                    outage.get("ngay")
-                )
-                ngay_ket_thuc = (
-                    outage.get("NGAY_KET_THUC") or 
-                    outage.get("ngay_ket_thuc") or
-                    outage.get("NGAY") or
-                    outage.get("ngay")
-                )
-                thoi_gian_bat_dau = (
-                    outage.get("THOI_GIAN_BAT_DAU") or 
-                    outage.get("thoi_gian_bat_dau") or
-                    outage.get("THOI_GIAN") or
-                    outage.get("thoi_gian") or
-                    outage.get("THOI_DIEM") or
-                    outage.get("thoi_diem") or
-                    ""
-                )
-                thoi_gian_ket_thuc = (
-                    outage.get("THOI_GIAN_KET_THUC") or 
-                    outage.get("thoi_gian_ket_thuc") or
-                    ""
-                )
-                ly_do = (
-                    outage.get("LY_DO") or 
-                    outage.get("ly_do") or
-                    outage.get("NOI_DUNG") or
-                    outage.get("noi_dung") or
-                    ""
-                )
-                khu_vuc = (
-                    outage.get("KHU_VUC") or 
-                    outage.get("khu_vuc") or
-                    outage.get("DIA_CHI") or
-                    outage.get("dia_chi") or
-                    ""
-                )
-                
-                # Parse dates to dd-mm-yyyy format if needed
-                if ngay_bat_dau:
-                    ngay_bat_dau = self._parse_date({"NGAY": ngay_bat_dau})
-                if ngay_ket_thuc:
-                    ngay_ket_thuc = self._parse_date({"NGAY": ngay_ket_thuc})
-
+            try:
+                cursor = conn.cursor()
                 cursor.execute("""
-                    INSERT OR REPLACE INTO power_outage_schedule 
-                    (userevn, ngay_bat_dau, ngay_ket_thuc, thoi_gian_bat_dau, 
-                     thoi_gian_ket_thuc, ly_do, khu_vuc)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                """, (self.customer_id, ngay_bat_dau, ngay_ket_thuc, 
-                      thoi_gian_bat_dau, thoi_gian_ket_thuc, ly_do, khu_vuc))
+                    CREATE TABLE IF NOT EXISTS power_outage_schedule (
+                        userevn TEXT, ngay_bat_dau TEXT, ngay_ket_thuc TEXT,
+                        thoi_gian_bat_dau TEXT, thoi_gian_ket_thuc TEXT,
+                        ly_do TEXT, khu_vuc TEXT,
+                        PRIMARY KEY (userevn, ngay_bat_dau, thoi_gian_bat_dau)
+                    )
+                """)
+                for outage in data:
+                    if not isinstance(outage, dict):
+                        continue
+                    date_value = outage.get("NGAY") or outage.get("ngay") or ""
+                    date_range = re.split(
+                        r"\\s+đến\\s+", str(date_value).replace("–", "đến").replace("—", "đến"),
+                        flags=re.IGNORECASE
+                    )
+                    start_value = (
+                        outage.get("NGAY_BAT_DAU") or outage.get("ngay_bat_dau")
+                        or (date_range[0] if date_range else date_value)
+                    )
+                    end_value = (
+                        outage.get("NGAY_KET_THUC") or outage.get("ngay_ket_thuc")
+                        or (date_range[-1] if len(date_range) > 1 else date_value)
+                    )
+                    start_date = parse_outage_date(start_value)
+                    end_date = parse_outage_date(end_value) or start_date
+                    if not start_date:
+                        _LOGGER.debug("Skip outage record with invalid date: %s", outage)
+                        continue
 
-            conn.commit()
-            conn.close()
-            _LOGGER.debug(f"Saved {len(data)} outage records for {self.customer_id}")
-
+                    start_time = (
+                        outage.get("THOI_GIAN_BAT_DAU") or outage.get("thoi_gian_bat_dau")
+                        or outage.get("THOI_GIAN") or outage.get("thoi_gian")
+                        or outage.get("THOI_DIEM") or outage.get("thoi_diem") or ""
+                    )
+                    end_time = outage.get("THOI_GIAN_KET_THUC") or outage.get("thoi_gian_ket_thuc") or ""
+                    reason = (
+                        outage.get("LY_DO") or outage.get("ly_do")
+                        or outage.get("NOI_DUNG") or outage.get("noi_dung") or ""
+                    )
+                    area = (
+                        outage.get("KHU_VUC") or outage.get("khu_vuc")
+                        or outage.get("DIA_CHI") or outage.get("dia_chi") or ""
+                    )
+                    cursor.execute("""
+                        INSERT OR REPLACE INTO power_outage_schedule
+                        (userevn, ngay_bat_dau, ngay_ket_thuc, thoi_gian_bat_dau,
+                         thoi_gian_ket_thuc, ly_do, khu_vuc)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        self.customer_id, start_date, end_date, str(start_time),
+                        str(end_time), str(reason), str(area)
+                    ))
+                conn.commit()
+            finally:
+                conn.close()
+            _LOGGER.debug("Saved %s outage records for %s", len(data), self.customer_id)
         except Exception as e:
-            _LOGGER.error(f"Error saving outage data: {e}", exc_info=True)
+            _LOGGER.error("Error saving outage data: %s", e, exc_info=True)
 
     def _parse_date(self, record: Dict) -> str:
         """Parse date from record to dd-mm-yyyy format."""
